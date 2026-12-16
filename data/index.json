@@ -1,4 +1,12 @@
 {
   "schemaVersion": 1,
-  "runs": []
+  "runs": [
+    {
+      "id": "20261216-x1-26-100-qwen35-08b",
+      "date": "2026-12-16",
+      "processor": "Snapdragon X X1-26-100",
+      "runtimeVersion": "0.13.0",
+      "results": "runs/20261216-x1-26-100-qwen35-08b/results.json"
+    }
+  ]
 }
