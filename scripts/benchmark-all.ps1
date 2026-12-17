@@ -4,15 +4,28 @@
 # ============================================================
 
 param(
-    [int]$PromptTokens = 512,
+    [Alias("PromptLengths")]
+    [ValidateRange(1, 2147483647)]
+    [int[]]$PromptTokens = @(512),
     [int]$GenerateTokens = 128,
     [int]$Repetitions = 3,
     [string[]]$Devices = @("cpu", "gpu", "npu", "hybrid"),
     [int]$CooldownSeconds = 5,
-    [switch]$RefreshModels
+    [switch]$RefreshModels,
+    [ValidateRange(0, 2147483647)]
+    [int]$ContextSize = 0
 )
 
 $ErrorActionPreference = "Stop"
+
+$PromptLengths = @($PromptTokens | Sort-Object -Unique)
+if ($PromptLengths.Count -eq 0) { throw "Specify at least one prompt length." }
+if ($ContextSize -gt 0 -and (($PromptLengths | Measure-Object -Maximum).Maximum + [long]$GenerateTokens) -gt $ContextSize) {
+    throw "ContextSize must fit the longest prompt plus generated tokens."
+}
+if ($PromptLengths.Count -gt 1 -and $ContextSize -eq 0) {
+    Write-Warning "Context capacity is runtime-selected. Specify -ContextSize for a controlled sweep if supported by your geniex-bench version."
+}
 
 $GenieX = "geniex"
 $Bench = Join-Path $PSScriptRoot "geniex-bench.exe"
@@ -148,7 +161,7 @@ Copy-Item $ModelListFile `
 
 $Results = @()
 $CurrentTest = 0
-$TotalTests = $Models.Count * $Devices.Count
+$TotalTests = $Models.Count * $Devices.Count * $PromptLengths.Count
 
 Write-Host "Models: $($Models.Count)"
 Write-Host "Total tests: $TotalTests"
@@ -161,163 +174,168 @@ Write-Host "Output: $OutputDir"
 foreach ($Model in $Models) {
 
     foreach ($Device in $Devices) {
+        foreach ($PromptLength in $PromptLengths) {
 
-        $CurrentTest++
+            $CurrentTest++
 
-        $ModelId = if ($Model.Plugin -eq "qairt") {
-            $Model.Name
-        } else {
-            "$($Model.Name):$($Model.Precision)"
-        }
+            $ModelId = if ($Model.Plugin -eq "qairt") {
+                $Model.Name
+            } else {
+                "$($Model.Name):$($Model.Precision)"
+            }
 
-        $SafeName = $ModelId -replace '[^a-zA-Z0-9._-]', '_'
+            $SafeName = $ModelId -replace '[^a-zA-Z0-9._-]', '_'
 
-        $LogFile = Join-Path `
-            $OutputDir "$SafeName-$Device.log"
+            $LogFile = Join-Path `
+                $OutputDir "$SafeName-$Device-p$PromptLength.log"
 
-        $ErrorFile = Join-Path `
-            $OutputDir "$SafeName-$Device.stderr.log"
+            $ErrorFile = Join-Path `
+                $OutputDir "$SafeName-$Device-p$PromptLength.stderr.log"
 
-        $BenchArgs = @(
-            "--plugin", $Model.Plugin
-            "--device", $Device
-            "-m", $ModelId
-            "-p", "$PromptTokens"
-            "-n", "$GenerateTokens"
-            "-r", "$Repetitions"
-        )
-
-        Write-Host "`n========================================"
-        Write-Host "[$CurrentTest/$TotalTests] $ModelId" `
-            -ForegroundColor Cyan
-
-        Write-Host "Plugin: $($Model.Plugin)"
-        Write-Host "Device: $Device"
-        Write-Host "========================================"
-        Write-Host "$Bench $($BenchArgs -join ' ')"
-
-        $Stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-
-        $ExitCode = $null
-        $TTFT = $null
-        $Prefill = $null
-        $Decode = $null
-        $Generated = $null
-        $NGL = $null
-        $Status = "FAILED"
-
-        try {
-
-            # Run as an independent native process.
-            $Process = Start-Process `
-                -FilePath $Bench `
-                -ArgumentList $BenchArgs `
-                -WorkingDirectory $PSScriptRoot `
-                -NoNewWindow `
-                -RedirectStandardOutput $LogFile `
-                -RedirectStandardError $ErrorFile `
-                -Wait `
-                -PassThru
-
-            $ExitCode = $Process.ExitCode
-
-            $OutputText = (
-                (Get-Content $LogFile -Raw -Encoding UTF8) +
-                "`n" +
-                (Get-Content $ErrorFile -Raw -Encoding UTF8)
+            $BenchArgs = @(
+                "--plugin", $Model.Plugin
+                "--device", $Device
+                "-m", $ModelId
+                "-p", "$PromptLength"
+                "-n", "$GenerateTokens"
+                "-r", "$Repetitions"
             )
 
-            Write-Host $OutputText
+            if ($ContextSize -gt 0) { $BenchArgs += @("-c", "$ContextSize") }
 
-            if ($OutputText -match 'ttft=([\d.]+)ms') {
-                $TTFT = [double]$Matches[1]
+            Write-Host "`n========================================"
+            Write-Host "[$CurrentTest/$TotalTests] $ModelId" `
+                -ForegroundColor Cyan
+
+            Write-Host "Plugin: $($Model.Plugin)"
+            Write-Host "Device: $Device | Prompt: $PromptLength | Generation: $GenerateTokens"
+            Write-Host "========================================"
+            Write-Host "$Bench $($BenchArgs -join ' ')"
+
+            $Stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+
+            $ExitCode = $null
+            $TTFT = $null
+            $Prefill = $null
+            $Decode = $null
+            $Generated = $null
+            $NGL = $null
+            $Status = "FAILED"
+
+            try {
+
+                # Run as an independent native process.
+                $Process = Start-Process `
+                    -FilePath $Bench `
+                    -ArgumentList $BenchArgs `
+                    -WorkingDirectory $PSScriptRoot `
+                    -NoNewWindow `
+                    -RedirectStandardOutput $LogFile `
+                    -RedirectStandardError $ErrorFile `
+                    -Wait `
+                    -PassThru
+
+                $ExitCode = $Process.ExitCode
+
+                $OutputText = (
+                    (Get-Content $LogFile -Raw -Encoding UTF8) +
+                    "`n" +
+                    (Get-Content $ErrorFile -Raw -Encoding UTF8)
+                )
+
+                Write-Host $OutputText
+
+                if ($OutputText -match 'ttft=([\d.]+)ms') {
+                    $TTFT = [double]$Matches[1]
+                }
+
+                if ($OutputText -match 'prefill=([\d.]+)tps') {
+                    $Prefill = [double]$Matches[1]
+                }
+
+                if ($OutputText -match 'decode=([\d.]+)tps') {
+                    $Decode = [double]$Matches[1]
+                }
+
+                if ($OutputText -match 'gen=(\d+)\s+tok') {
+                    $Generated = [int]$Matches[1]
+                }
+
+                if ($OutputText -match 'ngl=(-?\d+)') {
+                    $NGL = [int]$Matches[1]
+                }
+
+                if ($ExitCode -eq -1073741819) {
+                    $Status = "ACCESS_VIOLATION"
+                }
+                elseif ($ExitCode -eq 0 -and $null -ne $Decode) {
+                    $Status = "SUCCESS"
+                }
+                elseif ($ExitCode -eq 0) {
+                    $Status = "NO_RESULT"
+                }
+
+            }
+            catch {
+
+                $_ | Out-File $ErrorFile -Append -Encoding UTF8
+
+                Write-Host $_ -ForegroundColor Red
+                $Status = "ERROR"
+
+            }
+            finally {
+
+                $Stopwatch.Stop()
+
             }
 
-            if ($OutputText -match 'prefill=([\d.]+)tps') {
-                $Prefill = [double]$Matches[1]
+            $Result = [PSCustomObject]@{
+                Model           = $Model.Name
+                Size            = $Model.Size
+                Precision       = $Model.Precision
+                Plugin          = $Model.Plugin
+                Device          = $Device
+                PromptTokens    = $PromptLength
+                ContextSize     = if ($ContextSize -gt 0) { $ContextSize } else { $null }
+                GenerateTokens  = $GenerateTokens
+                Repetitions     = $Repetitions
+                NGL             = $NGL
+                TTFT_ms         = $TTFT
+                Prefill_tps     = $Prefill
+                Decode_tps      = $Decode
+                GeneratedTokens = $Generated
+                Duration_s      = [math]::Round(
+                    $Stopwatch.Elapsed.TotalSeconds, 2
+                )
+                ExitCode        = $ExitCode
+                Status          = $Status
+                LogFile         = Split-Path $LogFile -Leaf
+                ErrorLogFile    = Split-Path $ErrorFile -Leaf
             }
 
-            if ($OutputText -match 'decode=([\d.]+)tps') {
-                $Decode = [double]$Matches[1]
-            }
+            $Results += $Result
 
-            if ($OutputText -match 'gen=(\d+)\s+tok') {
-                $Generated = [int]$Matches[1]
-            }
-
-            if ($OutputText -match 'ngl=(-?\d+)') {
-                $NGL = [int]$Matches[1]
-            }
-
-            if ($ExitCode -eq -1073741819) {
-                $Status = "ACCESS_VIOLATION"
-            }
-            elseif ($ExitCode -eq 0 -and $null -ne $Decode) {
-                $Status = "SUCCESS"
-            }
-            elseif ($ExitCode -eq 0) {
-                $Status = "NO_RESULT"
-            }
-
-        }
-        catch {
-
-            $_ | Out-File $ErrorFile -Append -Encoding UTF8
-
-            Write-Host $_ -ForegroundColor Red
-            $Status = "ERROR"
-
-        }
-        finally {
-
-            $Stopwatch.Stop()
-
-        }
-
-        $Result = [PSCustomObject]@{
-            Model           = $Model.Name
-            Size            = $Model.Size
-            Precision       = $Model.Precision
-            Plugin          = $Model.Plugin
-            Device          = $Device
-            PromptTokens    = $PromptTokens
-            GenerateTokens  = $GenerateTokens
-            Repetitions     = $Repetitions
-            NGL             = $NGL
-            TTFT_ms         = $TTFT
-            Prefill_tps     = $Prefill
-            Decode_tps      = $Decode
-            GeneratedTokens = $Generated
-            Duration_s      = [math]::Round(
-                $Stopwatch.Elapsed.TotalSeconds, 2
-            )
-            ExitCode        = $ExitCode
-            Status          = $Status
-            LogFile         = Split-Path $LogFile -Leaf
-            ErrorLogFile    = Split-Path $ErrorFile -Leaf
-        }
-
-        $Results += $Result
-
-        $Results | Export-Csv `
-            (Join-Path $OutputDir "results.csv") `
-            -Encoding UTF8
-
-        ConvertTo-Json -InputObject @($Results) -Depth 5 |
-            Set-Content `
-                (Join-Path $OutputDir "results.json") `
+            $Results | Export-Csv `
+                (Join-Path $OutputDir "results.csv") `
                 -Encoding UTF8
 
-        $Color = if ($Status -eq "SUCCESS") {
-            "Green"
-        } else {
-            "Red"
+            ConvertTo-Json -InputObject @($Results) -Depth 5 |
+                Set-Content `
+                    (Join-Path $OutputDir "results.json") `
+                    -Encoding UTF8
+
+            $Color = if ($Status -eq "SUCCESS") {
+                "Green"
+            } else {
+                "Red"
+            }
+
+            Write-Host "Status: $Status" -ForegroundColor $Color
+            Write-Host "Exit code: $ExitCode"
+
+            Start-Sleep -Seconds $CooldownSeconds
         }
-
-        Write-Host "Status: $Status" -ForegroundColor $Color
-        Write-Host "Exit code: $ExitCode"
-
-        Start-Sleep -Seconds $CooldownSeconds
     }
 }
 
@@ -328,17 +346,18 @@ foreach ($Model in $Models) {
 Write-Host "`nBENCHMARK COMPLETE" -ForegroundColor Green
 
 $Results |
-    Select-Object Model, Precision, Device,
+    Select-Object Model, Precision, Device, PromptTokens,
         Prefill_tps, Decode_tps, TTFT_ms, Status |
     Format-Table -AutoSize
 
-Write-Host "`nRanked by decode speed:" -ForegroundColor Cyan
+Write-Host "`nRanked by prompt length, then decode speed:" -ForegroundColor Cyan
 
 $Results |
     Where-Object { $_.Status -eq "SUCCESS" } |
-    Sort-Object Decode_tps -Descending |
-    Select-Object Model, Precision, Device,
+    Sort-Object PromptTokens, @{ Expression = "Decode_tps"; Descending = $true } |
+    Select-Object Model, Precision, Device, PromptTokens,
         Prefill_tps, Decode_tps |
     Format-Table -AutoSize
 
 Write-Host "`nResults saved to: $OutputDir" -ForegroundColor Green
+
