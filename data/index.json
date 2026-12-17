@@ -16,6 +16,15 @@
       "runtime": "GenieX",
       "runtimeVersion": "0.13.0",
       "results": "runs/20261217-x1-26-100-geniex-v0130-9models/results.json"
+    },
+    {
+      "id": "synthetic-context-sweep-demo",
+      "synthetic": true,
+      "processor": "Snapdragon X X1-26-100 (illustrative)",
+      "memoryGB": 32,
+      "runtime": "GenieX (illustrative)",
+      "runtimeVersion": "0.13.0",
+      "results": "demo/context-sweep.json"
     }
   ]
 }
