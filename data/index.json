@@ -7,6 +7,15 @@
       "processor": "Snapdragon X X1-26-100",
       "runtimeVersion": "0.13.0",
       "results": "runs/20261216-x1-26-100-qwen35-08b/results.json"
+    },
+    {
+      "id": "20261217-x1-26-100-geniex-v0130-9models",
+      "date": "2026-12-17",
+      "processor": "Snapdragon X X1-26-100",
+      "memoryGB": 32,
+      "runtime": "GenieX",
+      "runtimeVersion": "0.13.0",
+      "results": "runs/20261217-x1-26-100-geniex-v0130-9models/results.json"
     }
   ]
 }
