@@ -13,7 +13,10 @@ param(
     [int]$CooldownSeconds = 5,
     [switch]$RefreshModels,
     [ValidateRange(0, 2147483647)]
-    [int]$ContextSize = 0
+    [int]$ContextSize = 0,
+    [ValidateRange(0, 2147483647)]
+    [int]$TimeoutSeconds = 600,
+    [switch]$DisableTelemetry
 )
 
 $ErrorActionPreference = "Stop"
@@ -61,8 +64,14 @@ if ((Test-Path $ModelListFile) -and (-not $RefreshModels)) {
 
     Write-Host "Discovering GenieX models..." -ForegroundColor Cyan
 
-    $RawOutput = & $GenieX list 2>&1
-    $ListExitCode = $LASTEXITCODE
+    $PrevErrorAction = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        $RawOutput = & $GenieX list 2>&1
+        $ListExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $PrevErrorAction
+    }
 
     if ($ListExitCode -ne 0) {
         throw "geniex list failed: exit code $ListExitCode"
@@ -163,6 +172,106 @@ $Results = @()
 $CurrentTest = 0
 $TotalTests = $Models.Count * $Devices.Count * $PromptLengths.Count
 
+$GpuLuids = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+$SoftwareLuids = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+if (-not $DisableTelemetry) {
+    try {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+public static class DxgiLuidHelper {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct DXGI_ADAPTER_DESC1 {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string Description;
+        public uint VendorId;
+        public uint DeviceId;
+        public uint SubSysId;
+        public uint Revision;
+        public UIntPtr DedicatedVideoMemory;
+        public UIntPtr DedicatedSystemMemory;
+        public UIntPtr SharedSystemMemory;
+        public uint AdapterLuidLow;
+        public int AdapterLuidHigh;
+        public uint Flags;
+    }
+
+    [ComImport, Guid("770aae78-f26f-4dba-a829-253c83d1b387"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IDXGIFactory1 {
+        void SetPrivateData();
+        void SetPrivateDataInterface();
+        void GetPrivateData();
+        void GetParent();
+        [PreserveSig] int EnumAdapters(uint Adapter, out IntPtr ppAdapter);
+        void MakeWindowAssociation();
+        void GetWindowAssociation();
+        void CreateSwapChain();
+        void CreateSoftwareAdapter();
+        [PreserveSig] int EnumAdapters1(uint Adapter, out IntPtr ppAdapter);
+        [PreserveSig] bool IsCurrent();
+    }
+
+    [ComImport, Guid("29038f61-3839-4626-91fd-086879011a05"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IDXGIAdapter1 {
+        void SetPrivateData();
+        void SetPrivateDataInterface();
+        void GetPrivateData();
+        void GetParent();
+        [PreserveSig] int EnumOutputs();
+        [PreserveSig] int GetDesc(IntPtr pDesc);
+        [PreserveSig] int CheckInterfaceSupport();
+        [PreserveSig] int GetDesc1(out DXGI_ADAPTER_DESC1 pDesc);
+    }
+
+    [DllImport("dxgi.dll")]
+    private static extern int CreateDXGIFactory1(ref Guid riid, [MarshalAs(UnmanagedType.IUnknown)] out object ppFactory);
+
+    public static string[] GetAdapterLuids() {
+        var list = new List<string>();
+        Guid iid = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
+        object factoryObj;
+        if (CreateDXGIFactory1(ref iid, out factoryObj) != 0 || factoryObj == null) return list.ToArray();
+        var factory = (IDXGIFactory1)factoryObj;
+        try {
+            for (uint i = 0; ; i++) {
+                IntPtr pAdapter;
+                if (factory.EnumAdapters1(i, out pAdapter) != 0 || pAdapter == IntPtr.Zero) break;
+                try {
+                    var adapter = (IDXGIAdapter1)Marshal.GetObjectForIUnknown(pAdapter);
+                    DXGI_ADAPTER_DESC1 desc;
+                    if (adapter.GetDesc1(out desc) == 0) {
+                        string luid = string.Format("luid_0x{0:x8}_0x{1:x8}", desc.AdapterLuidHigh, desc.AdapterLuidLow);
+                        list.Add(luid + "|" + desc.Flags);
+                    }
+                } finally {
+                    Marshal.Release(pAdapter);
+                }
+            }
+        } finally {
+            Marshal.ReleaseComObject(factoryObj);
+        }
+        return list.ToArray();
+    }
+}
+"@ -ErrorAction Stop
+        foreach ($Entry in [DxgiLuidHelper]::GetAdapterLuids()) {
+            $Parts = $Entry -split '\|', 2
+            $Luid = $Parts[0]
+            $Flags = [uint32]$Parts[1]
+            if (($Flags -band 2) -ne 0) {
+                [void]$SoftwareLuids.Add($Luid)
+            } else {
+                [void]$GpuLuids.Add($Luid)
+            }
+        }
+    } catch {
+        # DXGI LUID discovery unavailable; fall back to engtype matching.
+    }
+}
+
 Write-Host "Models: $($Models.Count)"
 Write-Host "Total tests: $TotalTests"
 Write-Host "Output: $OutputDir"
@@ -184,7 +293,7 @@ foreach ($Model in $Models) {
                 "$($Model.Name):$($Model.Precision)"
             }
 
-            $SafeName = $ModelId -replace '[^a-zA-Z0-9._-]', '_'
+            $SafeName = "$($Model.Name)_$($Model.Precision)" -replace '[^a-zA-Z0-9._-]', '_'
 
             $LogFile = Join-Path `
                 $OutputDir "$SafeName-$Device-p$PromptLength.log"
@@ -220,9 +329,80 @@ foreach ($Model in $Models) {
             $Decode = $null
             $Generated = $null
             $NGL = $null
+            $PeakRAMBytes = 0L
+            $PeakCPU = $null
+            $PeakGPU = $null
+            $PeakNPU = $null
+            $TelState = $null
+            $TelPs = $null
+            $TelAsync = $null
             $Status = "FAILED"
 
             try {
+
+                if (-not $DisableTelemetry) {
+                    $TelState = [hashtable]::Synchronized(@{
+                        Stop    = $false
+                        PeakCPU = $null
+                        PeakGPU = $null
+                        PeakNPU = $null
+                    })
+                    $TelPs = [PowerShell]::Create()
+                    [void]$TelPs.AddScript({
+                        param($State, $GpuLuids, $SoftwareLuids)
+                        $CpuCounter = '\Processor Information(_Total)\% Processor Utility'
+                        $Counters = @($CpuCounter, '\GPU Engine(*)\Utilization Percentage')
+                        $UseFallbackCpu = $false
+                        while (-not $State.Stop) {
+                            try {
+                                $Sample = Get-Counter -Counter $Counters -SampleInterval 1 -MaxSamples 1 -ErrorAction Stop
+                            } catch {
+                                if (-not $UseFallbackCpu) {
+                                    $UseFallbackCpu = $true
+                                    $Counters = @('\Processor(_Total)\% Processor Time', '\GPU Engine(*)\Utilization Percentage')
+                                }
+                                Start-Sleep -Milliseconds 250
+                                continue
+                            }
+
+                            $GpuTotals = @{}
+                            $NpuTotals = @{}
+
+                            foreach ($cs in $Sample.CounterSamples) {
+                                $path = $cs.Path
+                                if ($path -like '*\processor*') {
+                                    $v = [math]::Min(100.0, [math]::Max(0.0, [double]$cs.CookedValue))
+                                    if ($null -eq $State.PeakCPU -or $v -gt $State.PeakCPU) {
+                                        $State.PeakCPU = $v
+                                    }
+                                } elseif ($path -like '*\gpu engine(*') {
+                                    if ($path -match '(?i)(luid_0x[0-9a-f]+_0x[0-9a-f]+).*?engtype_([^\s\\)]+)') {
+                                        $luid = $Matches[1].ToLowerInvariant()
+                                        $eng = $Matches[2].ToLowerInvariant()
+                                        if ($SoftwareLuids.Contains($luid)) { continue }
+                                        $key = "$luid|$eng"
+                                        $isNpu = ($eng -match 'npu') -or ($GpuLuids.Count -gt 0 -and -not $GpuLuids.Contains($luid))
+                                        if ($isNpu) {
+                                            $NpuTotals[$key] = ([double]($NpuTotals[$key] ?? 0.0)) + [double]$cs.CookedValue
+                                        } else {
+                                            $GpuTotals[$key] = ([double]($GpuTotals[$key] ?? 0.0)) + [double]$cs.CookedValue
+                                        }
+                                    }
+                                }
+                            }
+
+                            if ($GpuTotals.Count -gt 0) {
+                                $gMax = [math]::Min(100.0, [math]::Max(0.0, ($GpuTotals.Values | Measure-Object -Maximum).Maximum))
+                                if ($null -eq $State.PeakGPU -or $gMax -gt $State.PeakGPU) { $State.PeakGPU = $gMax }
+                            }
+                            if ($NpuTotals.Count -gt 0) {
+                                $nMax = [math]::Min(100.0, [math]::Max(0.0, ($NpuTotals.Values | Measure-Object -Maximum).Maximum))
+                                if ($null -eq $State.PeakNPU -or $nMax -gt $State.PeakNPU) { $State.PeakNPU = $nMax }
+                            }
+                        }
+                    }).AddArgument($TelState).AddArgument($GpuLuids).AddArgument($SoftwareLuids)
+                    $TelAsync = $TelPs.BeginInvoke()
+                }
 
                 # Run as an independent native process.
                 $Process = Start-Process `
@@ -232,47 +412,73 @@ foreach ($Model in $Models) {
                     -NoNewWindow `
                     -RedirectStandardOutput $LogFile `
                     -RedirectStandardError $ErrorFile `
-                    -Wait `
                     -PassThru
 
-                $ExitCode = $Process.ExitCode
+                $Exited = $false
+                while ($true) {
+                    if (-not $DisableTelemetry) {
+                        try {
+                            $Process.Refresh()
+                            if ($Process.PeakWorkingSet64 -gt $PeakRAMBytes) {
+                                $PeakRAMBytes = $Process.PeakWorkingSet64
+                            }
+                        } catch {}
+                    }
+                    if ($Process.WaitForExit(250)) {
+                        $Exited = $true
+                        break
+                    }
+                    if ($TimeoutSeconds -gt 0 -and $Stopwatch.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
+                        break
+                    }
+                }
 
-                $OutputText = (
-                    (Get-Content $LogFile -Raw -Encoding UTF8) +
-                    "`n" +
-                    (Get-Content $ErrorFile -Raw -Encoding UTF8)
-                )
+                if (-not $Exited) {
+                    try { $Process.Kill($true) } catch { try { $Process.Kill() } catch {} }
+                    try { $Process.WaitForExit(5000) | Out-Null } catch {}
+                    $ExitCode = -1
+                    $Status = "TIMEOUT"
+                } else {
+                    $Process.WaitForExit()
+                    $ExitCode = $Process.ExitCode
+                }
+
+                $StdoutText = if (Test-Path $LogFile) { Get-Content $LogFile -Raw -Encoding UTF8 } else { "" }
+                $StderrText = if (Test-Path $ErrorFile) { Get-Content $ErrorFile -Raw -Encoding UTF8 } else { "" }
+                $OutputText = ($StdoutText ?? "") + "`n" + ($StderrText ?? "")
 
                 Write-Host $OutputText
 
-                if ($OutputText -match 'ttft=([\d.]+)ms') {
-                    $TTFT = [double]$Matches[1]
-                }
+                if ($Exited) {
+                    if ($OutputText -match 'ttft=([\d.]+)ms') {
+                        $TTFT = [double]$Matches[1]
+                    }
 
-                if ($OutputText -match 'prefill=([\d.]+)tps') {
-                    $Prefill = [double]$Matches[1]
-                }
+                    if ($OutputText -match 'prefill=([\d.]+)tps') {
+                        $Prefill = [double]$Matches[1]
+                    }
 
-                if ($OutputText -match 'decode=([\d.]+)tps') {
-                    $Decode = [double]$Matches[1]
-                }
+                    if ($OutputText -match 'decode=([\d.]+)tps') {
+                        $Decode = [double]$Matches[1]
+                    }
 
-                if ($OutputText -match 'gen=(\d+)\s+tok') {
-                    $Generated = [int]$Matches[1]
-                }
+                    if ($OutputText -match 'gen=(\d+)\s+tok') {
+                        $Generated = [int]$Matches[1]
+                    }
 
-                if ($OutputText -match 'ngl=(-?\d+)') {
-                    $NGL = [int]$Matches[1]
-                }
+                    if ($OutputText -match 'ngl=(-?\d+)') {
+                        $NGL = [int]$Matches[1]
+                    }
 
-                if ($ExitCode -eq -1073741819) {
-                    $Status = "ACCESS_VIOLATION"
-                }
-                elseif ($ExitCode -eq 0 -and $null -ne $Decode) {
-                    $Status = "SUCCESS"
-                }
-                elseif ($ExitCode -eq 0) {
-                    $Status = "NO_RESULT"
+                    if ($ExitCode -eq -1073741819) {
+                        $Status = "ACCESS_VIOLATION"
+                    }
+                    elseif ($ExitCode -eq 0 -and $null -ne $Decode) {
+                        $Status = "SUCCESS"
+                    }
+                    elseif ($ExitCode -eq 0) {
+                        $Status = "NO_RESULT"
+                    }
                 }
 
             }
@@ -287,6 +493,19 @@ foreach ($Model in $Models) {
             finally {
 
                 $Stopwatch.Stop()
+                if ($null -ne $TelState) {
+                    $TelState.Stop = $true
+                    if ($null -ne $TelAsync) {
+                        try { [void]$TelAsync.AsyncWaitHandle.WaitOne(2000) } catch {}
+                    }
+                    if ($null -ne $TelPs) {
+                        try { $TelPs.EndInvoke($TelAsync) | Out-Null } catch {}
+                        $TelPs.Dispose()
+                    }
+                    $PeakCPU = $TelState.PeakCPU
+                    $PeakGPU = $TelState.PeakGPU
+                    $PeakNPU = $TelState.PeakNPU
+                }
 
             }
 
@@ -308,6 +527,10 @@ foreach ($Model in $Models) {
                 Duration_s      = [math]::Round(
                     $Stopwatch.Elapsed.TotalSeconds, 2
                 )
+                PeakRAM_MB      = if ($PeakRAMBytes -gt 0) { [math]::Round($PeakRAMBytes / 1MB, 1) } else { $null }
+                PeakCPU_pct     = if ($null -ne $PeakCPU) { [math]::Round($PeakCPU, 1) } else { $null }
+                PeakGPU_pct     = if ($null -ne $PeakGPU) { [math]::Round($PeakGPU, 1) } else { $null }
+                PeakNPU_pct     = if ($null -ne $PeakNPU) { [math]::Round($PeakNPU, 1) } else { $null }
                 ExitCode        = $ExitCode
                 Status          = $Status
                 LogFile         = Split-Path $LogFile -Leaf
@@ -318,6 +541,7 @@ foreach ($Model in $Models) {
 
             $Results | Export-Csv `
                 (Join-Path $OutputDir "results.csv") `
+                -NoTypeInformation `
                 -Encoding UTF8
 
             ConvertTo-Json -InputObject @($Results) -Depth 5 |
