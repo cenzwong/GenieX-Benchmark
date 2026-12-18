@@ -1,8 +1,64 @@
 
+<#
+.SYNOPSIS
+GenieX Benchmark Runner for sweeping models, devices, and prompt lengths.
+
+.DESCRIPTION
+Runs geniex-bench.exe across discovered GenieX models, target devices, and one or more
+prompt lengths, collecting timing and optional hardware telemetry into timestamped
+results.csv and results.json files.
+
+.PARAMETER PromptTokens
+One or more prompt lengths (in tokens) to benchmark. Alias: PromptLengths. Default: @(512).
+
+.PARAMETER GenerateTokens
+Number of tokens to generate per test. Default: 128.
+
+.PARAMETER Repetitions
+Number of repetitions per test. Default: 3.
+
+.PARAMETER Devices
+Target backend devices to benchmark. Default: @("cpu", "gpu", "npu", "hybrid").
+
+.PARAMETER CooldownSeconds
+Seconds to sleep between tests. Default: 5.
+
+.PARAMETER RefreshModels
+Re-run `geniex list` instead of loading an existing model-list.txt.
+
+.PARAMETER ContextSize
+Optional context capacity (-c) passed to geniex-bench.exe. Must be >= max(PromptTokens) + GenerateTokens when > 0. Default: 0 (runtime-selected).
+
+.PARAMETER TimeoutSeconds
+Per-test timeout in seconds (0 disables timeout). Default: 600.
+
+.PARAMETER DisableTelemetry
+Skip CPU/GPU/NPU performance counter and peak RAM polling.
+
+.PARAMETER Help
+Display usage information and exit. Aliases: h. Also supports --help, -?, and /?.
+
+.EXAMPLE
+.\benchmark-all.ps1
+
+.EXAMPLE
+.\benchmark-all.ps1 -PromptTokens 128, 512, 1024, 2048, 4096
+
+.EXAMPLE
+.\benchmark-all.ps1 -PromptTokens 128, 512, 1024, 2048, 4096 -ContextSize 8192
+
+.EXAMPLE
+.\benchmark-all.ps1 -Devices gpu, npu -PromptTokens 512, 2048 -Repetitions 5
+
+.EXAMPLE
+.\benchmark-all.ps1 --help
+#>
+
 # ============================================================
 # GenieX Benchmark Runner
 # ============================================================
 
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [Alias("PromptLengths")]
     [ValidateRange(1, 2147483647)]
@@ -16,10 +72,51 @@ param(
     [int]$ContextSize = 0,
     [ValidateRange(0, 2147483647)]
     [int]$TimeoutSeconds = 600,
-    [switch]$DisableTelemetry
+    [switch]$DisableTelemetry,
+    [Alias("h")]
+    [switch]$Help,
+    [Parameter(DontShow = $true, ValueFromRemainingArguments = $true)]
+    [string[]]$RemainingArgs
 )
 
 $ErrorActionPreference = "Stop"
+
+function Show-Usage {
+    Write-Host @"
+GenieX Benchmark Runner
+
+Usage:
+  .\benchmark-all.ps1 [options]
+
+Options:
+  -PromptTokens, -PromptLengths <int[]>  Prompt lengths in tokens (default: 512)
+  -GenerateTokens <int>                  Tokens to generate per run (default: 128)
+  -Repetitions <int>                     Repetitions per test (default: 3)
+  -Devices <string[]>                    Devices: cpu, gpu, npu, hybrid (default: all)
+  -CooldownSeconds <int>                 Cooldown between tests in seconds (default: 5)
+  -RefreshModels                         Re-run 'geniex list' to refresh model-list.txt
+  -ContextSize <int>                     Fixed context capacity (-c); 0 = runtime default
+  -TimeoutSeconds <int>                  Per-test timeout in seconds; 0 = none (default: 600)
+  -DisableTelemetry                      Disable CPU/GPU/NPU counter & RAM polling
+  -Help, -h, --help, -?, /?              Show this help message and exit
+
+Examples:
+  .\benchmark-all.ps1
+  .\benchmark-all.ps1 -PromptTokens 128, 512, 1024, 2048, 4096
+  .\benchmark-all.ps1 -PromptTokens 128, 512, 1024, 2048, 4096 -ContextSize 8192
+  .\benchmark-all.ps1 -Devices gpu, npu -PromptTokens 512, 2048 -Repetitions 5
+  .\benchmark-all.ps1 --help
+"@
+}
+
+$ShowHelp = $Help -or ($RemainingArgs -contains "--help") -or ($RemainingArgs -contains "-help") -or ($RemainingArgs -contains "/?")
+if ($ShowHelp) {
+    Show-Usage
+    return
+}
+if ($RemainingArgs.Count -gt 0) {
+    throw "Unknown argument(s): $($RemainingArgs -join ', '). Run .\benchmark-all.ps1 --help for usage."
+}
 
 $PromptLengths = @($PromptTokens | Sort-Object -Unique)
 if ($PromptLengths.Count -eq 0) { throw "Specify at least one prompt length." }
